@@ -1,6 +1,7 @@
 package de.julianassmann.flutter_background
 
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -12,6 +13,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 
 class IsolateHolderService : Service() {
@@ -50,18 +52,30 @@ class IsolateHolderService : Service() {
         if (intent?.action == ACTION_SHUTDOWN) {
             cleanupService()
             stopSelf()
+            return START_NOT_STICKY
         } else if (intent?.action == ACTION_START) {
-            startService()
+            return if (startService()) START_STICKY else START_NOT_STICKY
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun cleanupService() {
+        cleanupLocks()
+        try {
+            stopForeground(true)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to stop foreground service cleanly", e)
+        }
+        FlutterBackgroundPlugin.notifyServiceStopped()
+    }
+
+    private fun cleanupLocks() {
         wakeLock?.apply {
             if (isHeld) {
                 release()
             }
         }
+        wakeLock = null
 
         if (FlutterBackgroundPlugin.enableWifiLock) {
             wifiLock?.apply {
@@ -70,12 +84,11 @@ class IsolateHolderService : Service() {
                 }
             }
         }
-
-        stopForeground(true)
+        wifiLock = null
     }
 
     @SuppressLint("WakelockTimeout")
-    private fun startService() {
+    private fun startService(): Boolean {
         val pm = applicationContext.packageManager
         val notificationIntent  =
             pm.getLaunchIntentForPackage(applicationContext.packageName)
@@ -112,6 +125,17 @@ class IsolateHolderService : Service() {
             .setPriority(FlutterBackgroundPlugin.notificationImportance)
             .build()
 
+        if (!startForegroundSafely(notification)) {
+            return false
+        }
+
+        acquireLocks()
+        FlutterBackgroundPlugin.notifyServiceStarted()
+        return true
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireLocks() {
         (getSystemService(Context.POWER_SERVICE) as PowerManager).run {
             wakeLock = newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG).apply {
                 setReferenceCounted(false)
@@ -119,19 +143,39 @@ class IsolateHolderService : Service() {
             }
         }
 
-        (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).run {
-            wifiLock = createWifiLock(WifiManager.WIFI_MODE_FULL, WIFILOCK_TAG).apply {
-                setReferenceCounted(false)
-                acquire()
+        if (FlutterBackgroundPlugin.enableWifiLock) {
+            (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).run {
+                wifiLock = createWifiLock(WifiManager.WIFI_MODE_FULL, WIFILOCK_TAG).apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
         }
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            // Use all foreground service types set in the manifest file
-            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST);
-        } else {
-            startForeground(1, notification)
+    private fun startForegroundSafely(notification: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // Use all foreground service types set in the manifest file
+                startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST)
+            } else {
+                startForeground(1, notification)
+            }
+            true
+        } catch (e: SecurityException) {
+            handleStartFailure(e)
+            false
+        } catch (e: RuntimeException) {
+            handleStartFailure(e)
+            false
         }
+    }
+
+    private fun handleStartFailure(error: Throwable) {
+        Log.e(TAG, "Unable to start foreground service", error)
+        cleanupLocks()
+        FlutterBackgroundPlugin.notifyServiceStartFailed(error)
+        stopSelf()
     }
 
     override fun onTaskRemoved(rootIntent: Intent) {

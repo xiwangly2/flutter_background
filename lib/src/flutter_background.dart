@@ -51,10 +51,11 @@ class FlutterBackground {
   /// May throw a [PlatformException].
   static Future<bool> enableBackgroundExecution() async {
     if (_isInitialized) {
-      final success =
-          await _channel.invokeMethod<bool>('enableBackgroundExecution');
-      _isBackgroundExecutionEnabled = true;
-      return success == true;
+      final success = await _channel.invokeMethod<bool>(
+        'enableBackgroundExecution',
+      );
+      _isBackgroundExecutionEnabled = success == true;
+      return _isBackgroundExecutionEnabled;
     } else {
       throw Exception(
           'FlutterBackground plugin must be initialized before calling enableBackgroundExecution()');

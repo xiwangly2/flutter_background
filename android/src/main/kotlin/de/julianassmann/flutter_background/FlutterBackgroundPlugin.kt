@@ -3,6 +3,8 @@ package de.julianassmann.flutter_background
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.NonNull
 import androidx.core.app.NotificationCompat
 
@@ -56,6 +58,63 @@ class FlutterBackgroundPlugin: FlutterPlugin, MethodCallHandler, ActivityAware {
     @JvmStatic
     var shouldRequestBatteryOptimizationsOff: Boolean = true
 
+    private const val SERVICE_START_TIMEOUT_MS = 5000L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingEnableResult: Result? = null
+    private var pendingEnableRequestId = 0
+
+    @JvmStatic
+    var isBackgroundExecutionRunning: Boolean = false
+      private set
+
+    @JvmStatic
+    fun preparePendingEnableResult(result: Result): Boolean {
+      if (pendingEnableResult != null) {
+        return false
+      }
+
+      pendingEnableRequestId += 1
+      val requestId = pendingEnableRequestId
+      pendingEnableResult = result
+      mainHandler.postDelayed({
+        if (pendingEnableResult != null && pendingEnableRequestId == requestId) {
+          val pending = pendingEnableResult
+          pendingEnableResult = null
+          isBackgroundExecutionRunning = false
+          pending?.error(
+            "ForegroundServiceStartTimeout",
+            "Timed out waiting for the foreground service to start.",
+            null
+          )
+        }
+      }, SERVICE_START_TIMEOUT_MS)
+      return true
+    }
+
+    @JvmStatic
+    fun notifyServiceStarted() {
+      isBackgroundExecutionRunning = true
+      val pending = pendingEnableResult
+      pendingEnableResult = null
+      pending?.success(true)
+    }
+
+    @JvmStatic
+    fun notifyServiceStartFailed(error: Throwable) {
+      isBackgroundExecutionRunning = false
+      val pending = pendingEnableResult
+      pendingEnableResult = null
+      pending?.error(
+        "ForegroundServiceStartError",
+        "Unable to start the foreground service: ${error.message}",
+        error.toString()
+      )
+    }
+
+    @JvmStatic
+    fun notifyServiceStopped() {
+      isBackgroundExecutionRunning = false
+    }
 
     fun loadNotificationConfiguration(context: Context?) {
       val sharedPref = context?.getSharedPreferences(context.packageName + "_preferences", Context.MODE_PRIVATE)
@@ -150,6 +209,12 @@ class FlutterBackgroundPlugin: FlutterPlugin, MethodCallHandler, ActivityAware {
         }
       }
       "enableBackgroundExecution" -> {
+        val appContext = context
+        if (appContext == null) {
+          result.error("NoContextError", "The plugin is not attached to an application context.", "")
+          return
+        }
+
         // Ensure all the necessary permissions are granted
         if (!permissionHandler!!.isWakeLockPermissionGranted()) {
           result.error("PermissionError", "Please add the WAKE_LOCK permission to the AndroidManifest.xml in order to use background_sockets.", "")
@@ -157,25 +222,48 @@ class FlutterBackgroundPlugin: FlutterPlugin, MethodCallHandler, ActivityAware {
         } else if (shouldRequestBatteryOptimizationsOff && !permissionHandler!!.isIgnoringBatteryOptimizations()) {
           result.error("PermissionError", "The battery optimizations are not turned off.", "")
         } else {
+          if (isBackgroundExecutionRunning) {
+            result.success(true)
+            return
+          }
+
+          if (!preparePendingEnableResult(result)) {
+            result.error("ForegroundServiceStartInProgress", "The foreground service is already starting.", "")
+            return
+          }
+
           val intent = Intent(context, IsolateHolderService::class.java)
           intent.action = IsolateHolderService.ACTION_START
-          if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            context!!.startForegroundService(intent)
-          } else {
-            context!!.startService(intent)
+          try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+              appContext.startForegroundService(intent)
+            } else {
+              appContext.startService(intent)
+            }
+          } catch (e: Exception) {
+            notifyServiceStartFailed(e)
           }
-          result.success(true)
         }
       }
       "disableBackgroundExecution" -> {
-        val intent = Intent(context!!, IsolateHolderService::class.java)
-        intent.action = IsolateHolderService.ACTION_SHUTDOWN
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-          context!!.startForegroundService(intent)
-        } else {
-          context!!.startService(intent)
+        val appContext = context
+        if (appContext == null) {
+          result.error("NoContextError", "The plugin is not attached to an application context.", "")
+          return
         }
-        result.success(true)
+
+        val intent = Intent(appContext, IsolateHolderService::class.java)
+        try {
+          appContext.stopService(intent)
+          notifyServiceStopped()
+          result.success(true)
+        } catch (e: Exception) {
+          result.error(
+            "ForegroundServiceStopError",
+            "Unable to stop the foreground service: ${e.message}",
+            e.toString()
+          )
+        }
       }
       else -> {
         result.notImplemented()
